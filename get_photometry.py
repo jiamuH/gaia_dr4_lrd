@@ -16,6 +16,7 @@ import argparse
 import csv
 import io
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -53,13 +54,17 @@ def sep_arcsec(ra1, dec1, ra2, dec2):
 def viz(table, ra, dec, cols, radius=R_MATCH):
     """Return rows (list of dict) from a VizieR table within radius arcsec."""
     p = {"-source": table, "-c": f"{ra:.6f} {dec:+.6f}", "-c.rs": str(radius), "-out.max": "20", "-out": ",".join(cols)}
-    for _ in range(3):
+    r = None
+    for attempt in range(4):
         try:
             r = requests.get(VIZ, params=p, timeout=40)
-            break
+            if r.ok and "#RESOURCE=" in r.text:   # a complete answer, with or without rows
+                break
         except requests.RequestException:
-            r = None
-    if r is None or not r.ok:
+            pass
+        r = None   # an incomplete answer (server busy) must not count as "no match"
+        time.sleep(2 * (attempt + 1))
+    if r is None:
         return None
     lines = [x for x in r.text.splitlines() if x and not x.startswith("#")]
     if len(lines) < 4:

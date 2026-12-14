@@ -7,6 +7,10 @@ os.makedirs(PLOTS, exist_ok=True)
 
 
 def plot_stem(name):
-    """Plot file prefix for a dataset: the run tag is dropped from candidate lists
-    ("dec26_cand" -> "cand"), so plot names stay short.  Other names are unchanged."""
-    return "cand" if name.endswith("_cand") else name
+    """Plot file prefix for a dataset.  Candidate lists get "cand" plus the run tag
+    ("ra12_14_cand" -> "cand_ra12_14"); the December run keeps the bare "cand" its plots
+    were first written with ("dec26_cand" -> "cand").  Other names are unchanged."""
+    if not name.endswith("_cand"):
+        return name
+    tag = name[: -len("_cand")]
+    return "cand" if tag == "dec26" else "cand_" + tag

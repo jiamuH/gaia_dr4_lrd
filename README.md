@@ -42,12 +42,30 @@ Each run has a name, used as the file prefix. Every step is resumable.
 | 2. XP spectra, line fit, tiers | `./venv/bin/python run_xp_regions.py --name full` | `<name>_lines.csv`, `<name>_cand_lines.csv`, `<name>_cand_xp_sampled.npz` |
 | 3. photometry and spectrum flags | `./venv/bin/python get_photometry.py --name full_cand` | `<name>_cand_phot.csv`, `known` flags, SED galleries |
 | 4. SPHEREx (optional, slow) | `./venv/bin/python spherex_phot.py --name full_cand --no-spec` | `spherex/<source_id>.csv` |
-| 5. plots | `./venv/bin/python plot_sed.py --name full_cand --gmax 19.5` and `./venv/bin/python plot_sky.py --name full_cand` | `plots/cand_sed_new_p*.png`, `cand_sed_known_p*.png`, `cand_sky.png` |
+| 5. plots | `./venv/bin/python plot_sed.py --name full_cand --gmax 19.5` and `./venv/bin/python plot_sky.py --name full_cand` | `plots/cand_full_sed_nospec_p*.png`, `cand_full_sed_known_p*.png`, `cand_full_sky.png` |
 
 Step 1 also takes a cone (`--ra --dec --radius`) or an RA window (`--sky --ra-min 345 --ra-max 180`).
 Step 2 reads the Gaia bulk parquet files over HTTP and skips the coefficient correlation columns
 (89% of the volume; they only affect the flux errors). Steps 1, 2 and 4 take from tens of minutes
 to hours.
+
+If the Gaia archive is down, add `--bulk` to step 1: the same selection is then made from the
+bulk-download GaiaSource files (crowded fields are not skipped in this mode).
+
+Candidate plots are named `cand_<run>_...`; the December run `dec26` keeps the bare `cand_...`.
+
+More `plot_sed.py` galleries (all with `--name <name>_cand`):
+
+| Option | Gallery |
+|---|---|
+| `--ra-hours H0 H1` | all candidates in an RA range; `--which nospec` only those without a spectrum, `--uv` only those with a GALEX detection, `--red-only` only beta_opt > 0, `--cutouts` adds image cutouts, `--no-zoom` skips the zoomed copy |
+| `--also <other>_cand` | combine a second run with `--name` (with `--ra-hours` or `--list`) |
+| `--all` | every source of the run, with spectra and cutouts |
+| `--list TAG` | the sources in `<name>_cand_TAG.csv` (column `source_id`) |
+
+Optional hand-made lists next to the tables: `<name>_cand_observed.csv` (`source_id, obs_name, z_spec`;
+targets already observed, drawn in their own gallery and left out of the no-spectrum ones) and
+`<name>_cand_exclude.csv` (`source_id, reason`; left out of every gallery, kept in the tables).
 
 `plot_sed.py --name <name>_cand --priority` draws one gallery, with image cutouts, of a ranked
 target list `<name>_cand_priority.csv` (columns `rank`, `source_id`).

@@ -7,6 +7,10 @@ RA window:    ./venv/bin/python select_red_points.py --name dec26 --sky --ra-min
 The Gaia archive aborts anonymous queries after 60 s and truncates them at 2000 rows, so the
 area is split into small cone tiles (split further when a tile is too dense).  Finished tiles
 are cached in DATA/tiles_<name>/, so an interrupted run resumes where it stopped.
+
+--bulk makes the same selection without the archive, from the bulk-download GaiaSource parquet
+files (only the needed columns of the files that overlap the area are read over HTTP).  Use it
+when the archive is down.  Finished files are cached in DATA/tiles_<name>/bulk/.
 """
 import argparse
 import csv
@@ -92,6 +96,115 @@ def tiles_sky(dec_min, bmin, step, dec_max=90.0, ra_min=0.0, ra_max=360.0):
     return keep
 
 
+BULK = "https://cdn.gea.esac.esa.int/Gaia/gdr4/GaiaSource"
+BULK_INDEX = os.path.join(DATA, "gaia_source_file_sizes.txt")
+OUT_COLS = [c.split(" AS ")[-1].replace("g.", "").strip() for c in COLS.split(", ")]
+HP_LEVEL = 6   # footprint resolution for choosing bulk files: nested HEALPix nside 64 (0.9 deg)
+
+
+def footprint_pixels(inside, dec_lo, dec_hi):
+    """Level-HP_LEVEL nested HEALPix pixels that contain a point of the selection area."""
+    import numpy as np
+    from astropy import units as u
+    from astropy_healpix import HEALPix
+    ra, dec = np.meshgrid(np.arange(0.05, 360, 0.1), np.arange(dec_lo + 0.05, dec_hi, 0.1))
+    ok = inside(ra.ravel(), dec.ravel())
+    hp = HEALPix(nside=2 ** HP_LEVEL, order="nested")
+    return np.unique(hp.lonlat_to_healpix(ra.ravel()[ok] * u.deg, dec.ravel()[ok] * u.deg))
+
+
+def region_range(region):
+    """[lo, hi) level-HP_LEVEL pixel range of a bulk region name (base pixel 0-9AB, then base-4 digits)."""
+    p, k = "0123456789AB".index(region[0]), len(region) - 1
+    for c in region[1:]:
+        p = p * 4 + int(c)
+    if k <= HP_LEVEL:
+        return p << (2 * (HP_LEVEL - k)), (p + 1) << (2 * (HP_LEVEL - k))
+    return p >> (2 * (k - HP_LEVEL)), (p >> (2 * (k - HP_LEVEL))) + 1
+
+
+def bulk_file(args, cache, f, pix, inside):
+    """Selected rows of one bulk GaiaSource file (cached as csv)."""
+    import fsspec
+    import numpy as np
+    import pandas as pd
+    import pyarrow.parquet as pq
+    out = os.path.join(cache, os.path.basename(f).replace(".parquet", ".csv"))
+    if os.path.exists(out):
+        return pd.read_csv(out, dtype=str, keep_default_na=False)
+    cols = [c for c in OUT_COLS if c != "bprp_over_g"] + ["phot_g_mean_flux", "phot_bp_mean_flux", "phot_rp_mean_flux"]
+    sh = 35 + 2 * (12 - HP_LEVEL)   # source_id -> level-HP_LEVEL pixel
+    err = ""
+    for attempt in range(4):
+        try:
+            with fsspec.filesystem("https").open(f"{BULK}/{f}", block_size=2 ** 22, cache_type="readahead") as fh:
+                pf = pq.ParquetFile(fh)
+                md, k = pf.metadata, pf.schema_arrow.names.index("source_id")
+                rgs = []
+                for g in range(md.num_row_groups):   # skip row groups that lie outside the area
+                    st = md.row_group(g).column(k).statistics
+                    if st is None or not st.has_min_max or np.any((pix >= st.min >> sh) & (pix <= st.max >> sh)):
+                        rgs.append(g)
+                t = pf.read_row_groups(rgs, columns=cols).to_pandas() if rgs else pd.DataFrame(columns=cols)
+            break
+        except Exception as ex:   # network errors: retry
+            err = repr(ex)
+            time.sleep(5 * (attempt + 1))
+    else:
+        raise RuntimeError(f"bulk file {f} failed: {err}")
+    t["bprp_over_g"] = (t.phot_bp_mean_flux + t.phot_rp_mean_flux) / t.phot_g_mean_flux
+    # the cuts of build_query (comparisons with a missing value are False, as in ADQL)
+    keep = ((t.phot_g_mean_mag < args.gmax) & (t.pm < 3 * np.hypot(t.pmra_error, t.pmdec_error))
+            & (t.parallax_over_error < 3) & (t.bprp_over_g < args.ratio_max))
+    if args.bprp_min > -5:
+        keep &= t.bp_rp > args.bprp_min
+    if args.star_max < 1:
+        keep &= t.classprob_dsc_combmod_star < args.star_max
+    t = t[keep.to_numpy(bool)]
+    t = t[inside(t.ra.to_numpy(float), t.dec.to_numpy(float))][OUT_COLS]
+    t.to_csv(out + ".tmp", index=False)
+    os.replace(out + ".tmp", out)
+    return pd.read_csv(out, dtype=str, keep_default_na=False)
+
+
+def run_bulk(args, inside, dec_lo, dec_hi):
+    import re
+    import numpy as np
+    import pandas as pd
+    if not os.path.exists(BULK_INDEX):
+        r = requests.get(f"{BULK}/_data_file_sizes.txt", timeout=60)
+        r.raise_for_status()
+        open(BULK_INDEX, "w").write(r.text)
+    pix = footprint_pixels(inside, dec_lo, dec_hi)
+    files = []
+    for line in open(BULK_INDEX):
+        m = re.search(r"region=([^/]+)/", line)
+        if m:
+            lo, hi = region_range(m.group(1))
+            if np.any((pix >= lo) & (pix < hi)):
+                files.append((line.split("\t")[0].lstrip("./"), int(line.split("\t")[1])))
+    files = files[: args.max_tiles]
+    files, size = [f for f, _ in files], sum(b for _, b in files)
+    cache = os.path.join(DATA, f"tiles_{args.name}", "bulk")
+    os.makedirs(cache, exist_ok=True)
+    print(f"{len(files)} bulk files overlap the area ({size / 1e9:.1f} GB on the server; about a third is read)"
+          f"  (cache: {cache})", flush=True)
+    parts, n, t0 = [], 0, time.time()
+    with ThreadPoolExecutor(args.threads) as ex:
+        for i, t in enumerate(ex.map(lambda f: bulk_file(args, cache, f, pix, inside), files)):
+            parts.append(t)
+            n += len(t)
+            if (i + 1) % 10 == 0 or i + 1 == len(files):
+                print(f"[{i + 1}/{len(files)}] kept {n}  {time.time() - t0:.0f}s", flush=True)
+    t = pd.concat(parts, ignore_index=True).drop_duplicates("source_id") if parts else pd.DataFrame()
+    if not len(t):
+        sys.exit("no sources selected")
+    t = t.iloc[np.argsort(t.source_id.astype("int64").to_numpy())]
+    out = os.path.join(DATA, args.name + ".csv")
+    t.to_csv(out, index=False)
+    print(f"wrote {len(t)} sources -> {out}")
+
+
 def query(args, t):
     q = build_query(*t, args.gmax, args.bprp_min, args.ratio_max, args.star_max)
     err = ""
@@ -144,7 +257,7 @@ def cached_tile(args, cache, k, t):
     rows = run_tile(args, t)
     tmp = f + ".tmp"
     with open(tmp, "w", newline="") as fh:
-        wr = csv.DictWriter(fh, fieldnames=[c.split(" AS ")[-1].replace("g.", "").strip() for c in COLS.split(", ")])
+        wr = csv.DictWriter(fh, fieldnames=OUT_COLS)
         wr.writeheader()
         wr.writerows(rows)
     os.replace(tmp, f)
@@ -170,7 +283,9 @@ def main():
                     help="max Gaia star probability; 1 = no cut (J1022+0841 has 0.89)")
     ap.add_argument("--step", type=float, default=3.0, help="tile size in deg")
     ap.add_argument("--threads", type=int, default=3)
-    ap.add_argument("--max-tiles", type=int, default=None, help="smoke test")
+    ap.add_argument("--max-tiles", type=int, default=None, help="smoke test (with --bulk: number of files)")
+    ap.add_argument("--bulk", action="store_true",
+                    help="read the bulk-download GaiaSource files instead of querying the archive")
     args = ap.parse_args()
 
     if args.sky:
@@ -182,6 +297,23 @@ def main():
             sys.exit("give --sky, or --ra --dec --radius")
         tl = tiles_cone(args.ra, args.dec, args.radius, args.step)
         inside = lambda r: sep_deg(float(r["ra"]), float(r["dec"]), args.ra, args.dec) <= args.radius  # noqa: E731
+    if args.bulk:
+        import numpy as np
+        d2r = np.pi / 180
+        if args.sky:
+            def inside_np(ra, dec):
+                sb = (np.sin(dec * d2r) * np.sin(27.12825 * d2r)
+                      + np.cos(dec * d2r) * np.cos(27.12825 * d2r) * np.cos((ra - 192.85948) * d2r))
+                ra_ok = ((ra >= args.ra_min) & (ra <= args.ra_max) if args.ra_min <= args.ra_max
+                         else (ra >= args.ra_min) | (ra <= args.ra_max))
+                return (dec > args.dec_min) & (dec < args.dec_max) & (np.abs(sb) > np.sin(args.bmin * d2r)) & ra_ok
+            return run_bulk(args, inside_np, max(args.dec_min, -90), min(args.dec_max, 90))
+
+        def inside_np(ra, dec):
+            c = (np.sin(dec * d2r) * np.sin(args.dec * d2r)
+                 + np.cos(dec * d2r) * np.cos(args.dec * d2r) * np.cos((ra - args.ra) * d2r))
+            return c >= np.cos(args.radius * d2r)
+        return run_bulk(args, inside_np, max(args.dec - args.radius, -90), min(args.dec + args.radius, 90))
     tl = tl[: args.max_tiles]
     cache = os.path.join(DATA, f"tiles_{args.name}")
     os.makedirs(cache, exist_ok=True)

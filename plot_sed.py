@@ -1,6 +1,6 @@
 """SED plots (photometry + Gaia XP spectrum) of the Ha_like sources, split in two figures:
 
-  PLOTS/<name>_sed_new.png    sources with NO existing spectrum (the candidates to check)
+  PLOTS/<name>_sed_nospec.png    sources with NO existing spectrum (the candidates to check)
   PLOTS/<name>_sed_known.png  sources that already have an SDSS/DESI/LAMOST spectrum or are
                               published LRDs, with the SDSS/DESI spectrum overplotted
 
@@ -27,8 +27,28 @@ SURVEY_COLOR = {"GALEX": "C4", "SDSS": "C0", "LS-DR10": "C2", "2MASS": "C1", "UK
 SPEC_COLOR = {"SDSS": "tab:cyan", "DESI": "gold"}
 
 
+ZOOM = (0.35, 1.03)   # um, wavelength range of the zoomed galleries
 CUT_ARCSEC, CUT_PIX = 30.0, 160
 CUT_LAYERS = (("ls-dr10", "LS DR10"), ("ps1", "PS1"))
+CUT_HIPS = {"ls-dr10": "CDS/P/DESI-Legacy-Surveys/DR10/color", "ps1": "CDS/P/PanSTARRS/DR1/color-i-r-g"}
+HIPS2FITS = "https://alasky.cds.unistra.fr/hips-image-services/hips2fits"
+
+
+def fetch_cutout(ra, dec, layer):
+    """JPEG bytes from the Legacy viewer, or, when that is down, the same survey from CDS hips2fits."""
+    import requests
+    tries = (("https://www.legacysurvey.org/viewer/cutout.jpg",
+              dict(ra=ra, dec=dec, layer=layer, pixscale=CUT_ARCSEC / CUT_PIX, size=CUT_PIX)),
+             (HIPS2FITS, dict(hips=CUT_HIPS[layer], width=CUT_PIX, height=CUT_PIX, fov=CUT_ARCSEC / 3600,
+                              projection="TAN", coordsys="icrs", ra=ra, dec=dec, format="jpg")))
+    for url, params in tries:
+        try:
+            r = requests.get(url, timeout=30, params=params)
+            r.raise_for_status()
+            return r.content
+        except requests.RequestException as ex:
+            err = ex
+    raise err
 
 
 def cutout(sid, ra, dec):
@@ -39,13 +59,11 @@ def cutout(sid, ra, dec):
         f = os.path.join(DATA, "cutouts", f"{sid}_{layer}.jpg")
         if not os.path.exists(f):
             try:
-                r = requests.get("https://www.legacysurvey.org/viewer/cutout.jpg", timeout=30,
-                                 params=dict(ra=ra, dec=dec, layer=layer, pixscale=CUT_ARCSEC / CUT_PIX, size=CUT_PIX))
-                r.raise_for_status()
+                content = fetch_cutout(ra, dec, layer)
             except requests.RequestException as ex:
                 print(f"cutout {sid} {layer} failed: {ex!r}")
                 continue
-            open(f, "wb").write(r.content)
+            open(f, "wb").write(content)
         img = plt.imread(f)
         if img.std() > 2:   # outside the footprint the viewer returns a blank image
             return img, label
@@ -86,7 +104,7 @@ def load_ext_spectra(name, t):
     return spectra
 
 
-def draw(name, t, phot, d, spectra, flam, out, ncol, cutouts=False):
+def draw(name, t, phot, d, spectra, flam, out, ncol, cutouts=False, zoom=False):
     if not len(t):
         print("nothing to plot for", out)
         return
@@ -101,10 +119,11 @@ def draw(name, t, phot, d, spectra, flam, out, ncol, cutouts=False):
     for ax, (_, r) in zip(axs.ravel(), t.iterrows()):
         sid = int(r.source_id)
         j = int(np.where(d["source_id"] == sid)[0][0])
-        ys = []
+        ys, zy = [], []
         for fam, s in (spectra or {}).get(sid, {}).items():
             ws, fs = rebin(s["wave"] / 1e4, s["flux"], s["ivar"], 9 if fam == "SDSS" else 17)
             y = conv(ws, fs)
+            zy += list(y[(y > 0) & (ws > ZOOM[0]) & (ws < ZOOM[1])])
             ax.plot(ws, np.where(y > 0, y, np.nan), color=SPEC_COLOR[fam], lw=0.7, zorder=1,
                     label=f"{s['release']} spec ({s['spectype']}, z={s['z']:.3f})")
         fx = conv(w, d["flux"][j] * 1e19)
@@ -145,8 +164,14 @@ def draw(name, t, phot, d, spectra, flam, out, ncol, cutouts=False):
             ax.axvline(lo, color=col, ls="--", lw=0.9, alpha=0.8, zorder=0)
             ax.text(lo, 0.985, lab, color=col, fontsize=8, ha="center", va="top", transform=ax.get_xaxis_transform(),
                     bbox=dict(fc="w", ec="none", pad=0.5, alpha=0.8))
-        ax.set_xticks([0.15, 0.3, 0.5, 1, 2, 5, 10, 20])
-        ax.set_xticklabels(["0.15", "0.3", "0.5", "1", "2", "5", "10", "20"], fontsize=8)
+        if zoom:   # optical only, linear wavelength axis, y range set by the spectra
+            zy = np.array(zy + list(fx[good][fx[good] > 0]))
+            ax.set_xscale("linear")
+            ax.set_xlim(*ZOOM)
+            ax.set_ylim(np.percentile(zy, 1) / 1.5, np.percentile(zy, 99.9) * 1.6)
+        else:
+            ax.set_xticks([0.15, 0.3, 0.5, 1, 2, 5, 10, 20])
+            ax.set_xticklabels(["0.15", "0.3", "0.5", "1", "2", "5", "10", "20"], fontsize=8)
         have = [s for s, k in (("SDSS", "has_sdss_spec"), ("DESI", "has_desi_spec"), ("LAMOST", "has_lamost_spec")) if r[k] == True]  # noqa: E712
         lrd = f"   known LRD {r.known_lrd}" if isinstance(r.known_lrd, str) and r.known_lrd else ""
         buv = beta_uv(r.z_if_Ha, p, w, d["flux"][j] * 1e19)
@@ -155,7 +180,10 @@ def draw(name, t, phot, d, spectra, flam, out, ncol, cutouts=False):
             for sp in ax.spines.values():
                 sp.set_edgecolor("red")
                 sp.set_linewidth(3)
-        ax.set_title((f"#{int(r['rank'])}  " if "rank" in t.columns else "") + f"{sid}  G={r.phot_g_mean_mag:.2f}  z(Gaia Ha)={r.z_if_Ha:.3f}  Ha/cont={r.peak_over_cont:.1f}\n"
+        obs = ""
+        if "obs_name" in t.columns:
+            obs = f"{r.obs_name}  " + (f"z(spec)={r.z_spec:.4f}  " if np.isfinite(r.z_spec) else "") + "observed\n"
+        ax.set_title(obs + (f"#{int(r['rank'])}  " if "rank" in t.columns else "") + f"{sid}  G={r.phot_g_mean_mag:.2f}  z(Gaia Ha)={r.z_if_Ha:.3f}  Ha/cont={r.peak_over_cont:.1f}\n"
                      f"$\\beta_{{opt}}$={r.beta_opt:.2f}  $\\beta_{{UV}}$={'n/a' if np.isnan(buv) else f'{buv:.2f}'}   "
                      f"spectrum: {'+'.join(have) if have else 'none'}{lrd}", fontsize=9, color="red" if is_v else "k")
         nbox.append(is_v)
@@ -200,6 +228,20 @@ def beta_uv(z, p, w_um, flux):
     return float(np.polyfit(np.log(lam), np.log(f), 1)[0])
 
 
+def load_observed(name):
+    """Sources already observed by us: DATA/<name>_observed.csv (columns source_id, obs_name, z_spec), if present.
+    They are left out of the no-spectrum galleries and drawn in their own gallery, <...>_sed_observed.png."""
+    f = os.path.join(DATA, name + "_observed.csv")
+    return pd.read_csv(f) if os.path.exists(f) else pd.DataFrame(columns=["source_id", "obs_name", "z_spec"])
+
+
+def drop_excluded(name, t):
+    """Leave out the sources listed in DATA/<name>_exclude.csv (columns source_id, reason), if present.
+    They stay in the tables; only the galleries skip them."""
+    f = os.path.join(DATA, name + "_exclude.csv")
+    return t[~t.source_id.isin(pd.read_csv(f).source_id)] if os.path.exists(f) else t
+
+
 def draw_pages(name, t, phot, d, spectra, flam, stem):
     """draw() in pages of PER_PAGE sources: <stem>.png, or <stem>_p1.png, _p2.png ... when more than one."""
     n = int(np.ceil(len(t) / PER_PAGE))
@@ -214,17 +256,88 @@ def draw_pages(name, t, phot, d, spectra, flam, stem):
 
 def make_plots(name, flam=True, which="both", gmax=None):
     t = pd.read_csv(os.path.join(DATA, name + "_lines.csv"))
-    t = t[t.klass == "Ha_like"].sort_values("phot_g_mean_mag")   # brightest first
+    t = drop_excluded(name, t[t.klass == "Ha_like"]).sort_values("phot_g_mean_mag")   # brightest first
     if gmax is not None:   # gallery only: the candidate files are not changed
         t = t[t.phot_g_mean_mag <= gmax]
     phot = pd.read_csv(os.path.join(DATA, name + "_phot.csv"))
     d = np.load(os.path.join(DATA, name + "_xp_sampled.npz"))
     known = t.known == True  # noqa: E712
     sfx = "" if flam else "_fnu"
-    if which in ("both", "new"):
-        draw_pages(name, t[~known], phot, d, None, flam, os.path.join(PLOTS, f"{plot_stem(name)}_sed_new{sfx}"))
+    obs = load_observed(name)
+    done = t.source_id.isin(obs.source_id)
+    if which in ("both", "nospec"):
+        draw_pages(name, t[~known & ~done], phot, d, None, flam, os.path.join(PLOTS, f"{plot_stem(name)}_sed_nospec{sfx}"))
+    if which in ("both", "observed") and len(obs):
+        draw(name, t.merge(obs, on="source_id"), phot, d, None, flam,
+             os.path.join(PLOTS, f"{plot_stem(name)}_sed_observed{sfx}.png"), ncol=NCOL, cutouts=True)
     if which in ("both", "known"):
         draw_pages(name, t[known], phot, d, load_ext_spectra(name, t[known]), flam, os.path.join(PLOTS, f"{plot_stem(name)}_sed_known{sfx}"))
+
+
+def load_sets(names):
+    """Candidates, photometry, XP spectra and existing spectra of one or more runs, concatenated."""
+    t = pd.concat([pd.read_csv(os.path.join(DATA, n + "_lines.csv")) for n in names], ignore_index=True)
+    t = t[t.klass == "Ha_like"].drop_duplicates("source_id")
+    for n in names:
+        t = drop_excluded(n, t)
+    phot = pd.concat([pd.read_csv(os.path.join(DATA, n + "_phot.csv")) for n in names], ignore_index=True)
+    ds = [np.load(os.path.join(DATA, n + "_xp_sampled.npz")) for n in names]
+    d = dict(wave_nm=ds[0]["wave_nm"], source_id=np.concatenate([x["source_id"] for x in ds]),
+             flux=np.concatenate([x["flux"] for x in ds]))
+    return t, phot, d
+
+
+def make_ra(name, h0, h1, flam=True, gmax=None, which="both", uv=False, also=(), cutouts=False, zoom=True, red=False, sel=None):
+    """One gallery of every candidate with h0 <= RA < h1 [hours], brightest first; existing spectra overplotted.
+    which="nospec": only the sources without a spectrum, with image cutouts, in <...>h_nospec.png.
+    uv=True: every candidate (with or without a spectrum) with a GALEX detection, minus the ones we observed,
+    with spectra overplotted and image cutouts, in <...>h_uv.png."""
+    names = [name, *also]
+    t, phot, d = load_sets(names)
+    t = t[(t.ra >= 15 * h0) & (t.ra < 15 * h1)].sort_values("phot_g_mean_mag")
+    if red:   # red optical continuum only (the red-framed panels)
+        t = t[t.beta_opt > BETA_OPT_MIN]
+    if gmax is not None:
+        t = t[t.phot_g_mean_mag <= gmax]
+
+    def ext(tt):   # existing spectra, from each run's own cache
+        out = {}
+        for n in names:
+            ids = pd.read_csv(os.path.join(DATA, n + "_lines.csv"), usecols=["source_id"]).source_id
+            out.update(load_ext_spectra(n, tt[(tt.known == True) & tt.source_id.isin(ids)]))  # noqa: E712
+        return out
+    if sel:   # a hand-picked list: DATA/<name>_<sel>.csv (column source_id) -> <...>_sed_<sel>.png
+        ids = pd.read_csv(os.path.join(DATA, f"{name}_{sel}.csv")).source_id
+        t = t[t.source_id.isin(ids)]
+        draw(name, t, phot, d, ext(t), flam, os.path.join(PLOTS, f"{plot_stem(name)}_sed_{sel}.png"), ncol=NCOL, cutouts=True)
+        return
+    if uv:
+        t = t[t.source_id.isin(phot.source_id[phot.survey == "GALEX"]) & ~t.source_id.isin(load_observed(name).source_id)]
+        draw(name, t, phot, d, ext(t), flam,
+             os.path.join(PLOTS, f"{plot_stem(name)}_sed_ra{h0:g}-{h1:g}h_uv.png"), ncol=NCOL, cutouts=True)
+        return
+    if which == "nospec":
+        draw(name, t[(t.known != True) & ~t.source_id.isin(load_observed(name).source_id)], phot, d, None, flam,  # noqa: E712
+             os.path.join(PLOTS, f"{plot_stem(name)}_sed_ra{h0:g}-{h1:g}h_nospec.png"), ncol=NCOL, cutouts=True)
+        return
+    spectra = ext(t)
+    draw(name, t, phot, d, spectra, flam, os.path.join(PLOTS, f"{plot_stem(name)}_sed_ra{h0:g}-{h1:g}h.png"), ncol=NCOL,
+         cutouts=cutouts)
+    if not zoom:
+        return
+    draw(name, t, phot, d, spectra, flam, os.path.join(PLOTS, f"{plot_stem(name)}_sed_ra{h0:g}-{h1:g}h_zoom.png"),
+         ncol=NCOL, zoom=True)
+
+
+def make_all(name, flam=True, gmax=None):
+    """One gallery of every source of the run (with and without spectra), existing spectra overplotted, with
+    image cutouts: <...>_sed_all.png.  Sorted by the lrd_dist column when the list has one, else by G."""
+    t, phot, d = load_sets([name])
+    t = t.sort_values("lrd_dist" if "lrd_dist" in t.columns else "phot_g_mean_mag")
+    if gmax is not None:
+        t = t[t.phot_g_mean_mag <= gmax]
+    draw(name, t, phot, d, load_ext_spectra(name, t[t.known == True]), flam,  # noqa: E712
+         os.path.join(PLOTS, f"{plot_stem(name)}_sed_all.png"), ncol=NCOL, cutouts=True)
 
 
 def make_priority(name, flam=True):
@@ -240,12 +353,28 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True)
     ap.add_argument("--fnu", action="store_true", help="plot f_nu instead of f_lambda")
-    ap.add_argument("--which", default="both", choices=["both", "new", "known"],
-                    help="new = no spectrum taken; known = with SDSS/DESI spectra overplotted")
+    ap.add_argument("--which", default="both", choices=["both", "nospec", "known", "observed"],
+                    help="nospec = no spectrum taken; known = with SDSS/DESI spectra overplotted;"
+                         " observed = the sources in DATA/<name>_observed.csv (both = all three)")
     ap.add_argument("--gmax", type=float, default=None, help="only plot sources with G <= this")
+    ap.add_argument("--ra-hours", type=float, nargs=2, metavar=("H0", "H1"),
+                    help="one gallery of all candidates (with and without spectra) in this RA range [hours];"
+                         " with --which nospec, only the ones without a spectrum, with image cutouts")
+    ap.add_argument("--also", nargs="*", default=[], metavar="NAME",
+                    help="with --ra-hours: more runs to combine with --name (plots keep the prefix of --name)")
+    ap.add_argument("--cutouts", action="store_true", help="with --ra-hours: image cutouts in the gallery of all candidates")
+    ap.add_argument("--no-zoom", action="store_true", help="with --ra-hours: skip the zoomed gallery")
+    ap.add_argument("--red-only", action="store_true", help="with --ra-hours: only sources with beta_opt > 0")
+    ap.add_argument("--list", metavar="TAG", help="one gallery of the sources in DATA/<name>_<TAG>.csv, with cutouts")
+    ap.add_argument("--uv", action="store_true", help="with --ra-hours: only candidates with a GALEX detection, known or not")
+    ap.add_argument("--all", action="store_true", help="one gallery of the whole run, spectra overplotted, with cutouts")
     ap.add_argument("--priority", action="store_true", help="one gallery of DATA/<name>_priority.csv, in rank order")
     a = ap.parse_args()
-    if a.priority:
+    if a.all:
+        make_all(a.name, not a.fnu, a.gmax)
+    elif a.priority:
         make_priority(a.name, not a.fnu)
+    elif a.ra_hours or a.list:
+        make_ra(a.name, *(a.ra_hours or (0, 24)), not a.fnu, a.gmax, a.which, a.uv, a.also, a.cutouts, not a.no_zoom, a.red_only, a.list)
     else:
         make_plots(a.name, not a.fnu, a.which, a.gmax)
